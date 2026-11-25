@@ -375,9 +375,15 @@ func (e *engine) compileModule(ctx context.Context, module *wasm.Module, listene
 	}
 	cm.executable = executable
 
-	for i, b := range relocator.bodies {
-		offset := cm.functionOffsets[i]
-		copy(executable[offset:], b)
+	if err = platform.WriteCodeSegment(executable, func() error {
+		for i, b := range relocator.bodies {
+			offset := cm.functionOffsets[i]
+			copy(executable[offset:], b)
+		}
+		relocator.resolveRelocations(machine, executable, importedFns)
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
 	if wazevoapi.PerfMapEnabled {
@@ -389,8 +395,6 @@ func (e *engine) compileModule(ctx context.Context, module *wasm.Module, listene
 			cm.sourceMap.executableOffsets[i] += uintptr(unsafe.Pointer(&cm.executable[0]))
 		}
 	}
-
-	relocator.resolveRelocations(machine, executable, importedFns)
 
 	if err = platform.MprotectCodeSegment(executable); err != nil {
 		return nil, err
@@ -626,9 +630,14 @@ func (e *engine) compileHostModule(ctx context.Context, module *wasm.Module, lis
 	}
 	cm.executable = executable
 
-	for i, b := range bodies {
-		offset := cm.functionOffsets[i]
-		copy(executable[offset:], b)
+	if err = platform.WriteCodeSegment(executable, func() error {
+		for i, b := range bodies {
+			offset := cm.functionOffsets[i]
+			copy(executable[offset:], b)
+		}
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 
 	if wazevoapi.PerfMapEnabled {
@@ -939,7 +948,12 @@ func mmapExecutable(src []byte) []byte {
 		panic(err)
 	}
 
-	copy(executable, src)
+	if err = platform.WriteCodeSegment(executable, func() error {
+		copy(executable, src)
+		return nil
+	}); err != nil {
+		panic(err)
+	}
 
 	if err = platform.MprotectCodeSegment(executable); err != nil {
 		panic(err)

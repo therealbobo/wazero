@@ -265,7 +265,10 @@ func deserializeCompiledModule(wazeroVersion string, rc io.ReadCloser) (cm *comp
 			return nil, false, err
 		}
 
-		_, err = io.ReadFull(reader, executable)
+		err = platform.WriteCodeSegment(executable, func() error {
+			_, err := io.ReadFull(reader, executable)
+			return err
+		})
 		if err != nil {
 			err = fmt.Errorf("compilationcache: error reading executable (len=%d): %v", executableLen, err)
 			return nil, false, err
