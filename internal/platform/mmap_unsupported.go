@@ -17,6 +17,6 @@ func mmapCodeSegment(size int) ([]byte, error) {
 	panic(errUnsupported)
 }
 
-func MprotectCodeSegment(b []byte) (err error) {
+func mprotectCodeSegment(b []byte) (err error) {
 	panic(errUnsupported)
 }

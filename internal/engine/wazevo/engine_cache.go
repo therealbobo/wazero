@@ -73,11 +73,16 @@ func (e *engine) getCompiledModule(module *wasm.Module, listeners []experimental
 				cm.listenerAfterTrampolines[i] = after
 			}
 		}
-		e.addCompiledModuleToMemory(module, cm)
 		ssaBuilder := ssa.NewBuilder()
 		machine := newMachine()
 		be := backend.NewCompiler(context.Background(), machine, ssaBuilder)
-		cm.executables.compileEntryPreambles(module, machine, be)
+		if err = cm.executables.compileEntryPreambles(module, machine, be); err != nil {
+			if len(cm.executable) > 0 {
+				_ = platform.MunmapCodeSegment(cm.executable)
+			}
+			return nil, false, err
+		}
+		e.addCompiledModuleToMemory(module, cm)
 
 		// Set the finalizer.
 		e.setFinalizer(cm.executables, executablesFinalizer)
@@ -258,29 +263,34 @@ func deserializeCompiledModule(wazeroVersion string, rc io.ReadCloser) (cm *comp
 		return
 	}
 
+	var ok bool
 	if executableLen > 0 {
-		executable, err := platform.MmapCodeSegment(int(executableLen))
-		if err != nil {
-			err = fmt.Errorf("compilationcache: error mmapping executable (len=%d): %v", executableLen, err)
-			return nil, false, err
-		}
-
-		_, err = io.ReadFull(reader, executable)
-		if err != nil {
+		buf := make([]byte, executableLen)
+		if _, err = io.ReadFull(reader, buf); err != nil {
 			err = fmt.Errorf("compilationcache: error reading executable (len=%d): %v", executableLen, err)
 			return nil, false, err
 		}
 
-		expected := crc32.Checksum(executable, crc)
+		expected := crc32.Checksum(buf, crc)
 		if _, err = io.ReadFull(reader, eightBytes[:4]); err != nil {
 			return nil, false, fmt.Errorf("compilationcache: could not read checksum: %v", err)
 		} else if checksum := binary.LittleEndian.Uint32(eightBytes[:4]); expected != checksum {
 			return nil, false, fmt.Errorf("compilationcache: checksum mismatch (expected %d, got %d)", expected, checksum)
 		}
 
-		if err = platform.MprotectCodeSegment(executable); err != nil {
+		executable, err := platform.MapCodeSegment(len(buf), func(dst []byte) error {
+			copy(dst, buf)
+			return nil
+		})
+		if err != nil {
+			err = fmt.Errorf("compilationcache: error mmapping executable (len=%d): %v", executableLen, err)
 			return nil, false, err
 		}
+		defer func() {
+			if !ok {
+				_ = platform.MunmapCodeSegment(executable)
+			}
+		}()
 		cm.executable = executable
 	}
 
@@ -347,6 +357,7 @@ func deserializeCompiledModule(wazeroVersion string, rc io.ReadCloser) (cm *comp
 			}
 		}
 	}
+	ok = true
 	return
 }
 

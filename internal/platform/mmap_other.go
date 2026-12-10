@@ -1,6 +1,6 @@
 // Separated from linux which has support for huge pages.
 
-//go:build unix && !linux
+//go:build unix && !linux && (!darwin || ios)
 
 package platform
 
@@ -16,4 +16,8 @@ func mmapCodeSegment(size int) ([]byte, error) {
 		// Private as this is in-process memory region.
 		unix.MAP_ANON|unix.MAP_PRIVATE,
 	)
+}
+
+func munmapCodeSegment(code []byte) error {
+	return unix.Munmap(code)
 }

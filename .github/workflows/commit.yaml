@@ -97,6 +97,17 @@ jobs:
       # Since -short is not added in the scratch tests, all the tests are run in CI in practice.
       - run: make test go_test_options='-timeout 20m -race -short'
 
+      - name: Run hardened macOS processes with and without allow-jit
+        if: runner.os == 'macOS'
+        run: |
+          go test -c -o "$RUNNER_TEMP/wazero.test" .
+          plutil -create xml1 "$RUNNER_TEMP/jit.plist"
+          /usr/libexec/PlistBuddy -c 'Add :com.apple.security.cs.allow-jit bool true' "$RUNNER_TEMP/jit.plist"
+          codesign --force --sign - --options runtime --entitlements "$RUNNER_TEMP/jit.plist" "$RUNNER_TEMP/wazero.test"
+          "$RUNNER_TEMP/wazero.test" -test.run '^TestDarwinSharedJITRegion$'
+          codesign --force --sign - --options runtime "$RUNNER_TEMP/wazero.test"
+          WAZERO_TEST_HARDENED_NO_JIT=1 "$RUNNER_TEMP/wazero.test" -test.run '^TestDarwinHardenedWithoutJIT$'
+
       - name: "Generate coverage report"  # only once (not per OS)
         if: runner.os == 'Linux'
         run: make coverage

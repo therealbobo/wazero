@@ -25,7 +25,7 @@ func mmapCodeSegment(size int) ([]byte, error) {
 
 var old = uint32(windows.PAGE_READWRITE)
 
-func MprotectCodeSegment(b []byte) (err error) {
+func mprotectCodeSegment(b []byte) (err error) {
 	address := unsafe.Pointer(&b[0])
 	return windows.VirtualProtect(uintptr(address), uintptr(len(b)), windows.PAGE_EXECUTE_READ, &old)
 }

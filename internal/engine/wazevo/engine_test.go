@@ -17,7 +17,7 @@ import (
 func Test_sharedFunctionsFinalizer(t *testing.T) {
 	sf := &sharedFunctions{}
 
-	buf, err := platform.MmapCodeSegment(100)
+	buf, err := platform.MapCodeSegment(100, func([]byte) error { return nil })
 	require.NoError(t, err)
 	sf.executable = buf
 
@@ -26,7 +26,7 @@ func Test_sharedFunctionsFinalizer(t *testing.T) {
 }
 
 func Test_executablesFinalizer(t *testing.T) {
-	b, err := platform.MmapCodeSegment(100)
+	b, err := platform.MapCodeSegment(100, func([]byte) error { return nil })
 	require.NoError(t, err)
 
 	exec := &executables{}
@@ -168,7 +168,9 @@ func TestEngine_sortedCompiledModules(t *testing.T) {
 		e.addCompiledModuleToSortedList(cm4)
 		e.addCompiledModuleToSortedList(cm2)
 		e.addCompiledModuleToSortedList(cm3)
+		backing := e.sortedCompiledModules
 		e.deleteCompiledModuleFromSortedList(cm4)
+		require.Nil(t, backing[3]) // Allow the executable finalizer to release its pages.
 		require.Equal(t, 3, len(e.sortedCompiledModules))
 		requireEqualExisting(t, e, []uintptr{addr1, addr2, addr3})
 		e.deleteCompiledModuleFromSortedList(cm2)

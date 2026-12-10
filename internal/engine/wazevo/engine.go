@@ -189,9 +189,9 @@ func (e *engine) CompileModule(ctx context.Context, module *wasm.Module, listene
 	return nil
 }
 
-func (exec *executables) compileEntryPreambles(m *wasm.Module, machine backend.Machine, be backend.Compiler) {
+func (exec *executables) compileEntryPreambles(m *wasm.Module, machine backend.Machine, be backend.Compiler) error {
 	if len(m.TypeSection) == 0 {
-		return
+		return nil
 	}
 
 	var preambles []byte
@@ -208,7 +208,14 @@ func (exec *executables) compileEntryPreambles(m *wasm.Module, machine backend.M
 		sizes[i] = len(buf) + align
 	}
 
-	exec.entryPreambles = mmapExecutable(preambles)
+	executable, err := platform.MapCodeSegment(len(preambles), func(dst []byte) error {
+		copy(dst, preambles)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	exec.entryPreambles = executable
 	exec.entryPreamblesPtrs = make([]*byte, len(sizes))
 
 	offset := 0
@@ -223,6 +230,7 @@ func (exec *executables) compileEntryPreambles(m *wasm.Module, machine backend.M
 				uint64(size), fmt.Sprintf("entry_preamble::type=%s", typ.String()))
 		}
 	}
+	return nil
 }
 
 func (e *engine) compileModule(ctx context.Context, module *wasm.Module, listeners []experimental.FunctionListener, ensureTermination bool) (*compiledModule, error) {
@@ -252,7 +260,6 @@ func (e *engine) compileModule(ctx context.Context, module *wasm.Module, listene
 
 	ssaBuilder := ssa.NewBuilder()
 	be := backend.NewCompiler(ctx, machine, ssaBuilder)
-	cm.executables.compileEntryPreambles(module, machine, be)
 	cm.functionOffsets = make([]int, localFns)
 
 	var indexes []int
@@ -369,15 +376,22 @@ func (e *engine) compileModule(ctx context.Context, module *wasm.Module, listene
 	}
 
 	// Allocate executable memory and then copy the generated machine code.
-	executable, err := platform.MmapCodeSegment(relocator.totalSize)
+	executable, err := platform.MapCodeSegment(relocator.totalSize, func(dst []byte) error {
+		for i, b := range relocator.bodies {
+			offset := cm.functionOffsets[i]
+			copy(dst[offset:], b)
+		}
+		relocator.resolveRelocations(machine, dst, importedFns)
+		return nil
+	})
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
 	cm.executable = executable
 
-	for i, b := range relocator.bodies {
-		offset := cm.functionOffsets[i]
-		copy(executable[offset:], b)
+	if err = cm.executables.compileEntryPreambles(module, machine, be); err != nil {
+		_ = platform.MunmapCodeSegment(executable)
+		return nil, err
 	}
 
 	if wazevoapi.PerfMapEnabled {
@@ -390,11 +404,6 @@ func (e *engine) compileModule(ctx context.Context, module *wasm.Module, listene
 		}
 	}
 
-	relocator.resolveRelocations(machine, executable, importedFns)
-
-	if err = platform.MprotectCodeSegment(executable); err != nil {
-		return nil, err
-	}
 	cm.sharedFunctions = e.sharedFunctions
 	e.setFinalizer(cm.executables, executablesFinalizer)
 	return cm, nil
@@ -620,24 +629,22 @@ func (e *engine) compileHostModule(ctx context.Context, module *wasm.Module, lis
 	}
 
 	// Allocate executable memory and then copy the generated machine code.
-	executable, err := platform.MmapCodeSegment(totalSize)
+	executable, err := platform.MapCodeSegment(totalSize, func(dst []byte) error {
+		for i, b := range bodies {
+			offset := cm.functionOffsets[i]
+			copy(dst[offset:], b)
+		}
+		return nil
+	})
 	if err != nil {
-		panic(err)
+		return nil, err
 	}
 	cm.executable = executable
-
-	for i, b := range bodies {
-		offset := cm.functionOffsets[i]
-		copy(executable[offset:], b)
-	}
 
 	if wazevoapi.PerfMapEnabled {
 		wazevoapi.PerfMap.Flush(uintptr(unsafe.Pointer(&executable[0])), cm.functionOffsets)
 	}
 
-	if err = platform.MprotectCodeSegment(executable); err != nil {
-		return nil, err
-	}
 	e.setFinalizer(cm.executables, executablesFinalizer)
 	return cm, nil
 }
@@ -697,8 +704,7 @@ func (e *engine) deleteCompiledModuleFromSortedList(cm *compiledModule) {
 	if index >= len(e.sortedCompiledModules) {
 		return
 	}
-	copy(e.sortedCompiledModules[index:], e.sortedCompiledModules[index+1:])
-	e.sortedCompiledModules = e.sortedCompiledModules[:len(e.sortedCompiledModules)-1]
+	e.sortedCompiledModules = slices.Delete(e.sortedCompiledModules, index, index+1)
 }
 
 func (e *engine) compiledModuleOfAddr(addr uintptr) *compiledModule {
@@ -934,14 +940,11 @@ func executablesFinalizer(exec *executables) {
 }
 
 func mmapExecutable(src []byte) []byte {
-	executable, err := platform.MmapCodeSegment(len(src))
+	executable, err := platform.MapCodeSegment(len(src), func(dst []byte) error {
+		copy(dst, src)
+		return nil
+	})
 	if err != nil {
-		panic(err)
-	}
-
-	copy(executable, src)
-
-	if err = platform.MprotectCodeSegment(executable); err != nil {
 		panic(err)
 	}
 	return executable

@@ -38,14 +38,36 @@ func compilerPlatformSupports(features api.CoreFeatures) bool {
 	}
 }
 
-// MmapCodeSegment allocates and returns a byte slice to copy executable code into.
+// MapCodeSegment allocates an executable code segment of size bytes, invokes
+// write to populate it, and transitions the segment to read-execute.
+// On failure or panic, the segment is unmapped before returning.
 //
-// See https://man7.org/linux/man-pages/man2/mmap.2.html for mmap API and flags.
-func MmapCodeSegment(size int) ([]byte, error) {
+// Every write to the code segment must happen inside write on the calling
+// goroutine, and write must not call MapCodeSegment: on darwin/arm64 the
+// segment is writable only on the calling thread for the duration of write,
+// and the instruction cache is invalidated afterwards.
+func MapCodeSegment(size int, write func(dst []byte) error) ([]byte, error) {
 	if size == 0 {
-		panic("BUG: MmapCodeSegment with zero length")
+		panic("BUG: MapCodeSegment with zero length")
 	}
-	return mmapCodeSegment(size)
+	seg, err := mmapCodeSegment(size)
+	if err != nil {
+		return nil, err
+	}
+	var ok bool
+	defer func() {
+		if !ok {
+			_ = MunmapCodeSegment(seg)
+		}
+	}()
+	if err = writeCodeSegment(seg, write); err != nil {
+		return nil, err
+	}
+	if err = mprotectCodeSegment(seg); err != nil {
+		return nil, err
+	}
+	ok = true
+	return seg, nil
 }
 
 // MunmapCodeSegment unmaps the given memory region.
@@ -57,14 +79,14 @@ func MunmapCodeSegment(code []byte) error {
 }
 
 func executableMmapSupported() bool {
-	seg, err := MmapCodeSegment(1)
+	seg, err := mmapCodeSegment(1)
 	if err != nil {
 		return false
 	}
 	defer func() {
 		_ = MunmapCodeSegment(seg)
 	}()
-	if err := MprotectCodeSegment(seg); err != nil {
+	if err := mprotectCodeSegment(seg); err != nil {
 		return false
 	}
 	return true

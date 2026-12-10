@@ -70,3 +70,7 @@ func mmapCodeSegment(size int) ([]byte, error) {
 
 	return unix.Mmap(-1, 0, size, prot, flag)
 }
+
+func munmapCodeSegment(code []byte) error {
+	return unix.Munmap(code)
+}
