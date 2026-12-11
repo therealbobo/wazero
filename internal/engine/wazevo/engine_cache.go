@@ -56,37 +56,52 @@ func (e *engine) getCompiledModule(module *wasm.Module, listeners []experimental
 		return
 	}
 	cm, ok, err = e.getCompiledModuleFromCache(module)
-	if ok {
-		cm.parent = e
-		cm.module = module
-		cm.sharedFunctions = e.sharedFunctions
-		cm.ensureTermination = ensureTermination
-		cm.offsets = wazevoapi.NewModuleContextOffsetData(module, len(listeners) > 0)
-		if len(listeners) > 0 {
-			cm.listeners = listeners
-			cm.listenerBeforeTrampolines = make([]*byte, len(module.TypeSection))
-			cm.listenerAfterTrampolines = make([]*byte, len(module.TypeSection))
-			for i := range module.TypeSection {
-				typ := &module.TypeSection[i]
-				before, after := e.getListenerTrampolineForType(typ)
-				cm.listenerBeforeTrampolines[i] = before
-				cm.listenerAfterTrampolines[i] = after
-			}
-		}
-		ssaBuilder := ssa.NewBuilder()
-		machine := newMachine()
-		be := backend.NewCompiler(context.Background(), machine, ssaBuilder)
-		if err = cm.executables.compileEntryPreambles(module, machine, be); err != nil {
-			if len(cm.executable) > 0 {
-				_ = platform.MunmapCodeSegment(cm.executable)
-			}
-			return nil, false, err
-		}
-		e.addCompiledModuleToMemory(module, cm)
-
-		// Set the finalizer.
-		e.setFinalizer(cm.executables, executablesFinalizer)
+	if !ok {
+		return
 	}
+	exec := cm.executable
+	var finalized bool
+	defer func() {
+		if !finalized && len(exec) > 0 {
+			_ = platform.MunmapCodeSegment(exec)
+		}
+	}()
+
+	var sf *sharedFunctions
+	if sf, err = e.getSharedFunctions(); err != nil {
+		return nil, false, err
+	}
+	cm.parent = e
+	cm.module = module
+	cm.sharedFunctions = sf
+	cm.ensureTermination = ensureTermination
+	cm.offsets = wazevoapi.NewModuleContextOffsetData(module, len(listeners) > 0)
+	if len(listeners) > 0 {
+		cm.listeners = listeners
+		cm.listenerBeforeTrampolines = make([]*byte, len(module.TypeSection))
+		cm.listenerAfterTrampolines = make([]*byte, len(module.TypeSection))
+		for i := range module.TypeSection {
+			typ := &module.TypeSection[i]
+			var before, after *byte
+			before, after, err = e.getListenerTrampolineForType(typ)
+			if err != nil {
+				return nil, false, err
+			}
+			cm.listenerBeforeTrampolines[i] = before
+			cm.listenerAfterTrampolines[i] = after
+		}
+	}
+	ssaBuilder := ssa.NewBuilder()
+	machine := newMachine()
+	be := backend.NewCompiler(context.Background(), machine, ssaBuilder)
+	if err = cm.executables.compileEntryPreambles(module, machine, be); err != nil {
+		return nil, false, err
+	}
+	// Set the finalizer before publishing so cm cannot become unreachable
+	// without releasing both executable and entryPreambles.
+	e.setFinalizer(cm.executables, executablesFinalizer)
+	finalized = true
+	e.addCompiledModuleToMemory(module, cm)
 	return
 }
 
@@ -265,32 +280,50 @@ func deserializeCompiledModule(wazeroVersion string, rc io.ReadCloser) (cm *comp
 
 	var ok bool
 	if executableLen > 0 {
-		buf := make([]byte, executableLen)
-		if _, err = io.ReadFull(reader, buf); err != nil {
-			err = fmt.Errorf("compilationcache: error reading executable (len=%d): %v", executableLen, err)
-			return nil, false, err
-		}
-
-		expected := crc32.Checksum(buf, crc)
-		if _, err = io.ReadFull(reader, eightBytes[:4]); err != nil {
-			return nil, false, fmt.Errorf("compilationcache: could not read checksum: %v", err)
-		} else if checksum := binary.LittleEndian.Uint32(eightBytes[:4]); expected != checksum {
-			return nil, false, fmt.Errorf("compilationcache: checksum mismatch (expected %d, got %d)", expected, checksum)
-		}
-
-		executable, err := platform.MapCodeSegment(len(buf), func(dst []byte) error {
-			copy(dst, buf)
+		var readErr error
+		executable, err := platform.MapCodeSegment(int(executableLen), func(dst []byte) error {
+			// Stream through a small scratch buffer so large cached modules do not
+			// double peak memory and read(2) never writes directly into MAP_JIT.
+			var scratch [32 * 1024]byte
+			for offset := 0; offset < len(dst); {
+				chunk := scratch[:]
+				if rem := len(dst) - offset; rem < len(chunk) {
+					chunk = chunk[:rem]
+				}
+				n, err := reader.Read(chunk)
+				copy(dst[offset:offset+n], chunk[:n])
+				offset += n
+				if err != nil {
+					if err == io.EOF && offset == len(dst) {
+						break
+					}
+					if err == io.EOF && offset > 0 {
+						err = io.ErrUnexpectedEOF
+					}
+					readErr = err
+					return err
+				}
+			}
 			return nil
 		})
 		if err != nil {
-			err = fmt.Errorf("compilationcache: error mmapping executable (len=%d): %v", executableLen, err)
-			return nil, false, err
+			if readErr != nil {
+				return nil, false, fmt.Errorf("compilationcache: error reading executable (len=%d): %v", executableLen, readErr)
+			}
+			return nil, false, fmt.Errorf("compilationcache: error mmapping executable (len=%d): %v", executableLen, err)
 		}
 		defer func() {
 			if !ok {
 				_ = platform.MunmapCodeSegment(executable)
 			}
 		}()
+
+		expected := crc32.Checksum(executable, crc)
+		if _, err = io.ReadFull(reader, eightBytes[:4]); err != nil {
+			return nil, false, fmt.Errorf("compilationcache: could not read checksum: %v", err)
+		} else if checksum := binary.LittleEndian.Uint32(eightBytes[:4]); expected != checksum {
+			return nil, false, fmt.Errorf("compilationcache: checksum mismatch (expected %d, got %d)", expected, checksum)
+		}
 		cm.executable = executable
 	}
 

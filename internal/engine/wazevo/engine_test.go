@@ -35,14 +35,22 @@ func Test_executablesFinalizer(t *testing.T) {
 	require.Nil(t, exec.executable)
 }
 
-type fakeFinalizer map[*executables]func(module *executables)
+type fakeFinalizer map[any]func()
 
 func (f fakeFinalizer) setFinalizer(obj interface{}, finalizer interface{}) {
-	cf := obj.(*executables)
-	if _, ok := f[cf]; ok { // easier than adding a field for testing.T
-		panic(fmt.Sprintf("BUG: %v already had its finalizer set", cf))
+	if _, ok := f[obj]; ok { // easier than adding a field for testing.T
+		panic(fmt.Sprintf("BUG: %v already had its finalizer set", obj))
 	}
-	f[cf] = finalizer.(func(*executables))
+	switch o := obj.(type) {
+	case *executables:
+		fn := finalizer.(func(*executables))
+		f[obj] = func() { fn(o) }
+	case *sharedFunctions:
+		fn := finalizer.(func(*sharedFunctions))
+		f[obj] = func() { fn(o) }
+	default:
+		panic(fmt.Sprintf("BUG: unexpected finalizer target %T", obj))
+	}
 }
 
 func TestEngine_CompileModule(t *testing.T) {
@@ -73,8 +81,8 @@ func TestEngine_CompileModule(t *testing.T) {
 			require.NoError(t, err)
 
 			// Pretend the finalizer executed, by invoking them one-by-one.
-			for k, v := range ff {
-				v(k)
+			for _, v := range ff {
+				v()
 			}
 		})
 	}

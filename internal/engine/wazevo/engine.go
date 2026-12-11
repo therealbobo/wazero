@@ -130,7 +130,7 @@ var _ wasm.Engine = (*engine)(nil)
 func NewEngine(ctx context.Context, _ api.CoreFeatures, fc filecache.Cache) wasm.Engine {
 	machine := newMachine()
 	be := backend.NewCompiler(ctx, machine, ssa.NewBuilder())
-	e := &engine{
+	return &engine{
 		compiledModules: make(map[wasm.ModuleID]*compiledModuleWithCount),
 		setFinalizer:    runtime.SetFinalizer,
 		machine:         machine,
@@ -138,8 +138,6 @@ func NewEngine(ctx context.Context, _ api.CoreFeatures, fc filecache.Cache) wasm
 		fileCache:       fc,
 		wazeroVersion:   version.GetWazeroVersion(),
 	}
-	e.compileSharedFunctions()
-	return e
 }
 
 // CompileModule implements wasm.Engine.
@@ -162,7 +160,21 @@ func (e *engine) CompileModule(ctx context.Context, module *wasm.Module, listene
 	if err != nil {
 		return err
 	}
-	if cm, err = e.addCompiledModule(module, cm); err != nil {
+	if len(listeners) > 0 {
+		cm.listeners = listeners
+		cm.listenerBeforeTrampolines = make([]*byte, len(module.TypeSection))
+		cm.listenerAfterTrampolines = make([]*byte, len(module.TypeSection))
+		for i := range module.TypeSection {
+			typ := &module.TypeSection[i]
+			before, after, err := e.getListenerTrampolineForType(typ)
+			if err != nil {
+				return err
+			}
+			cm.listenerBeforeTrampolines[i] = before
+			cm.listenerAfterTrampolines[i] = after
+		}
+	}
+	if _, err = e.addCompiledModule(module, cm); err != nil {
 		return err
 	}
 
@@ -172,18 +184,6 @@ func (e *engine) CompileModule(ctx context.Context, module *wasm.Module, listene
 			if err != nil {
 				return err
 			}
-		}
-	}
-
-	if len(listeners) > 0 {
-		cm.listeners = listeners
-		cm.listenerBeforeTrampolines = make([]*byte, len(module.TypeSection))
-		cm.listenerAfterTrampolines = make([]*byte, len(module.TypeSection))
-		for i := range module.TypeSection {
-			typ := &module.TypeSection[i]
-			before, after := e.getListenerTrampolineForType(typ)
-			cm.listenerBeforeTrampolines[i] = before
-			cm.listenerAfterTrampolines[i] = after
 		}
 	}
 	return nil
@@ -248,6 +248,11 @@ func (e *engine) compileModule(ctx context.Context, module *wasm.Module, listene
 	importedFns, localFns := int(module.ImportFunctionCount), len(module.FunctionSection)
 	if localFns == 0 {
 		return cm, nil
+	}
+
+	sf, err := e.getSharedFunctions()
+	if err != nil {
+		return nil, err
 	}
 
 	machine := newMachine()
@@ -404,7 +409,7 @@ func (e *engine) compileModule(ctx context.Context, module *wasm.Module, listene
 		}
 	}
 
-	cm.sharedFunctions = e.sharedFunctions
+	cm.sharedFunctions = sf
 	e.setFinalizer(cm.executables, executablesFinalizer)
 	return cm, nil
 }
@@ -758,7 +763,25 @@ func (e *engine) NewModuleEngine(m *wasm.Module, mi *wasm.ModuleInstance) (wasm.
 	return me, nil
 }
 
-func (e *engine) compileSharedFunctions() {
+func (e *engine) getSharedFunctions() (*sharedFunctions, error) {
+	e.mux.RLock()
+	fns := e.sharedFunctions
+	e.mux.RUnlock()
+	if fns != nil {
+		return fns, nil
+	}
+	e.mux.Lock()
+	defer e.mux.Unlock()
+	if e.sharedFunctions != nil {
+		return e.sharedFunctions, nil
+	}
+	if err := e.compileSharedFunctionsLocked(); err != nil {
+		return nil, err
+	}
+	return e.sharedFunctions, nil
+}
+
+func (e *engine) compileSharedFunctionsLocked() error {
 	var sizes [12]int
 	var trampolines []byte
 
@@ -859,8 +882,16 @@ func (e *engine) compileSharedFunctions() {
 			Results: []ssa.Type{},
 		}, false))
 
+	executable, err := platform.MapCodeSegment(len(trampolines), func(dst []byte) error {
+		copy(dst, trampolines)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+
 	fns := &sharedFunctions{
-		executable:          mmapExecutable(trampolines),
+		executable:          executable,
 		listenerTrampolines: make(listenerTrampolines),
 	}
 	e.setFinalizer(fns, sharedFunctionsFinalizer)
@@ -906,6 +937,7 @@ func (e *engine) compileSharedFunctions() {
 	}
 
 	e.sharedFunctions = fns
+	return nil
 }
 
 func sharedFunctionsFinalizer(sf *sharedFunctions) {
@@ -939,17 +971,6 @@ func executablesFinalizer(exec *executables) {
 	exec.entryPreamblesPtrs = nil
 }
 
-func mmapExecutable(src []byte) []byte {
-	executable, err := platform.MapCodeSegment(len(src), func(dst []byte) error {
-		copy(dst, src)
-		return nil
-	})
-	if err != nil {
-		panic(err)
-	}
-	return executable
-}
-
 func (cm *compiledModule) functionIndexOf(addr uintptr) wasm.Index {
 	addr -= uintptr(unsafe.Pointer(&cm.executable[0]))
 	offset := cm.functionOffsets
@@ -963,9 +984,15 @@ func (cm *compiledModule) functionIndexOf(addr uintptr) wasm.Index {
 	return wasm.Index(index)
 }
 
-func (e *engine) getListenerTrampolineForType(functionType *wasm.FunctionType) (before, after *byte) {
+func (e *engine) getListenerTrampolineForType(functionType *wasm.FunctionType) (before, after *byte, err error) {
 	e.mux.Lock()
 	defer e.mux.Unlock()
+
+	if e.sharedFunctions == nil {
+		if err = e.compileSharedFunctionsLocked(); err != nil {
+			return nil, nil, err
+		}
+	}
 
 	trampoline, ok := e.sharedFunctions.listenerTrampolines[functionType]
 	if !ok {
@@ -984,13 +1011,19 @@ func (e *engine) getListenerTrampolineForType(functionType *wasm.FunctionType) (
 		buf = e.machine.CompileGoFunctionTrampoline(wazevoapi.ExitCodeCallListenerAfter, afterSig, false)
 		executable = append(executable, buf...)
 
-		trampoline.executable = mmapExecutable(executable)
+		trampoline.executable, err = platform.MapCodeSegment(len(executable), func(dst []byte) error {
+			copy(dst, executable)
+			return nil
+		})
+		if err != nil {
+			return nil, nil, err
+		}
 		trampoline.before = &trampoline.executable[0]
 		trampoline.after = &trampoline.executable[offset]
 
 		e.sharedFunctions.listenerTrampolines[functionType] = trampoline
 	}
-	return trampoline.before, trampoline.after
+	return trampoline.before, trampoline.after, nil
 }
 
 func (cm *compiledModule) getSourceOffset(pc uintptr) uint64 {

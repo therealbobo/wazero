@@ -8,6 +8,7 @@ import (
 	"testing"
 	"testing/iotest"
 
+	"github.com/tetratelabs/wazero/internal/platform"
 	"github.com/tetratelabs/wazero/internal/testing/require"
 	"github.com/tetratelabs/wazero/internal/u32"
 	"github.com/tetratelabs/wazero/internal/u64"
@@ -240,6 +241,19 @@ func TestDeserializeCompiledModule(t *testing.T) {
 			expErr: "compilationcache: error reading executable (len=5): EOF",
 		},
 		{
+			name: "truncated executable",
+			in: concat(
+				[]byte(magic),
+				[]byte{byte(len(testVersion))},
+				[]byte(testVersion),
+				u32.LeBytes(1), // number of functions.
+				u64.LeBytes(0), // offset.
+				u64.LeBytes(5), // size of the executable.
+				[]byte{1, 2},   // truncated machine code.
+			),
+			expErr: "compilationcache: error reading executable (len=5): unexpected EOF",
+		},
+		{
 			name: "bad crc",
 			in: concat(
 				magic,
@@ -322,6 +336,9 @@ func TestDeserializeCompiledModule(t *testing.T) {
 						require.EqualError(t, err, tc.expErr)
 					} else {
 						require.NoError(t, err)
+						if cm != nil && len(cm.executable) > 0 {
+							defer func() { require.NoError(t, platform.MunmapCodeSegment(cm.executable)) }()
+						}
 						require.Equal(t, tc.expCompiledModule, cm)
 					}
 
@@ -330,6 +347,32 @@ func TestDeserializeCompiledModule(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDeserializeCompiledModule_MultiChunk(t *testing.T) {
+	// Exceed the 32 KiB streaming scratch buffer to exercise multiple chunks.
+	code := make([]byte, 70*1024+13)
+	for i := range code {
+		code[i] = byte(i*31 + 7)
+	}
+	in := concat(
+		magic,
+		[]byte{byte(len(testVersion))},
+		[]byte(testVersion),
+		u32.LeBytes(1),
+		u64.LeBytes(0),
+		u64.LeBytes(uint64(len(code))),
+		code,
+		crcf(code),
+		[]byte{0},
+		u32.LeBytes(0),
+	)
+
+	cm, stale, err := deserializeCompiledModule(testVersion, io.NopCloser(bytes.NewReader(in)))
+	require.NoError(t, err)
+	require.False(t, stale)
+	defer func() { require.NoError(t, platform.MunmapCodeSegment(cm.executable)) }()
+	require.Equal(t, code, cm.executable)
 }
 
 func Test_fileCacheKey(t *testing.T) {
